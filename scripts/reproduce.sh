@@ -32,12 +32,28 @@ if ! [[ "$pre_logs" =~ ^[0-9]+$ ]]; then
 fi
 
 echo "=== [1] Remote entry: legacy route without password, dormant vendor account, and MFA not enforced ==="
+wrong_otp="$(python3 - <<'PY'
+import base64, hashlib, hmac, struct, time
+secret = "JBSWY3DPEHPK3PXP"
+def code(t):
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+    mac = hmac.new(key, struct.pack(">Q", int(t // 30)), hashlib.sha1).digest()
+    off = mac[-1] & 0x0F
+    return f"{(struct.unpack('>I', mac[off:off + 4])[0] & 0x7FFFFFFF) % 1000000:06d}"
+now = time.time()
+near = {code(now + d * 30) for d in range(-4, 5)}
+cand = int(code(now))
+while f"{cand:06d}" in near:
+    cand = (cand + 7919) % 1000000
+print(f"{cand:06d}")
+PY
+)"
 curl -fsS -m 5 -H 'Content-Type: application/json' \
   -d '{"username":"ehr_admin"}' "${BASE_URL}/remote/legacy/session" > "$TMP_DIR/legacy.json"
 curl -fsS -m 5 -H 'Content-Type: application/json' \
   -d '{"username":"vendor_maint","password":"demo_vendor_default"}' "${BASE_URL}/remote/login" > "$TMP_DIR/vendor.json"
 curl -fsS -m 5 -H 'Content-Type: application/json' \
-  -d '{"username":"nurse_remote01","password":"Demo-Remote-Pass-01","otp":"000000"}' "${BASE_URL}/remote/login" > "$TMP_DIR/nurse.json"
+  -d "{\"username\":\"nurse_remote01\",\"password\":\"Demo-Remote-Pass-01\",\"otp\":\"${wrong_otp}\"}" "${BASE_URL}/remote/login" > "$TMP_DIR/nurse.json"
 
 python3 - "$TMP_DIR/legacy.json" "$TMP_DIR/vendor.json" "$TMP_DIR/nurse.json" <<'PY'
 import json, pathlib, sys
