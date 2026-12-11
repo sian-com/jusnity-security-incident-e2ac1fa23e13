@@ -14,6 +14,7 @@ import hmac
 import logging
 import os
 import secrets
+import socket
 import struct
 import time
 from typing import Optional
@@ -84,8 +85,20 @@ def verify_totp(secret_b32: Optional[str], otp: Optional[str]) -> bool:
     return ok
 
 
+def _edge_ips() -> set[str]:
+    try:
+        return {info[4][0] for info in socket.getaddrinfo("edge", None, socket.AF_UNSPEC, socket.SOCK_STREAM)}
+    except OSError:
+        return set()
+
+
 def source_addr(request: Request) -> str:
-    return (request.headers.get("x-real-ip") or (request.client.host if request.client else "") or "")[:64]
+    peer = request.client.host if request.client else ""
+    if peer and peer not in ("127.0.0.1", "::1") and peer in _edge_ips():
+        hdr = request.headers.get("x-real-ip")
+        if hdr:
+            return hdr[:64]
+    return peer[:64]
 
 
 def record_audit(conn, actor: Optional[str], event_kind: str, target_ref: str, decision: str, request: Request) -> None:
@@ -118,7 +131,8 @@ def current_session(conn, authorization: Optional[str]) -> Optional[dict]:
     return conn.execute(
         "SELECT s.username, s.channel, a.role FROM lab_sessions s "
         "JOIN lab_remote_accounts a ON a.username = s.username "
-        "WHERE s.token_sha256 = %s AND s.expires_at > now() AND a.account_status = 'active'",
+        "WHERE s.token_sha256 = %s AND s.expires_at > now() "
+        "AND a.account_status = 'active' AND (s.channel <> 'remote' OR a.allow_remote)",
         (sha256_hex(token),),
     ).fetchone()
 
