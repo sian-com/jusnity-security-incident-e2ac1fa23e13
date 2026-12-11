@@ -2,15 +2,16 @@
 教材用の最小構成：外部接続口（VPN 装置相当）の認証と、院内の診療データ API を1つにまとめたデモアプリ。
 架空データのみ。実在の製品・システムの実装を推定・再現したものではない。
 
-main（脆弱構成）の問題点：
-  - 旧版互換の診断用ルートがパスワードなしでセッションを発行する（更新されずに残った入口）
-  - 二要素認証（TOTP）は登録されているのに検証していない。休眠アカウント・遠隔不可アカウントも通す
-  - 遠隔セッションでも院内向けの一括出力（病院相当・併設ケア施設相当の全項目）に届く
-  - 何も監査ログに残さない
+solution（多層修正）：
+  1. 入口認証：旧版互換ルートを廃止。TOTP を必ず検証し、休眠・遠隔不可アカウントを拒否。失敗応答は一律
+  2. 到達範囲：院内向け経路は onsite 経路の ehr_admin だけ。遠隔セッションは /remote/api/* のみ
+  3. DB権限：接続ロールは最小権限（db/init.sql）、コンテナは非 root（Dockerfile）
+  4. 監査記録：ログイン成功・失敗、院内向け経路の拒否・許可を追記のみの監査ログへ（秘密情報・個人情報は含めない）
 """
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import secrets
 import struct
@@ -18,25 +19,33 @@ import time
 from typing import Optional
 
 import psycopg
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-remote-ehr-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
+TOTP_WINDOW = 1  # 前後1ステップ（30秒）まで許容
 
-app = FastAPI(title="Remote Access Demo Gateway")
+logger = logging.getLogger("ehr_app")
+app = FastAPI(title="Remote Access Demo Gateway", docs_url=None, redoc_url=None, openapi_url=None)
+
+# 検証用のダミー（存在しないアカウントでも同じ計算量にして応答時間差を減らす）
+_DUMMY_HASH = "pbkdf2_sha256$100000$00$" + "0" * 64
 
 
 class LoginIn(BaseModel):
-    username: str
-    password: str
-    otp: Optional[str] = None
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+    otp: Optional[str] = Field(default=None, max_length=12)
 
 
-class LegacySessionIn(BaseModel):
-    username: str
+@app.exception_handler(psycopg.Error)
+async def handle_db_error(_request: Request, exc: psycopg.Error):
+    logger.error("database error: sqlstate=%s", getattr(exc, "sqlstate", "unknown"))
+    return JSONResponse(status_code=500, content={"detail": "internal_server_error"})
 
 
 def get_conn():
@@ -65,7 +74,31 @@ def totp_code(secret_b32: str, for_time: float, step: int = 30, digits: int = 6)
     return f"{code:0{digits}d}"
 
 
-def issue_session(conn, username: str, channel: str = "remote") -> str:
+def verify_totp(secret_b32: Optional[str], otp: Optional[str]) -> bool:
+    if not secret_b32 or not otp or not otp.isdigit() or len(otp) != 6:
+        return False
+    now = time.time()
+    ok = False
+    for drift in range(-TOTP_WINDOW, TOTP_WINDOW + 1):
+        ok |= hmac.compare_digest(totp_code(secret_b32, now + drift * 30), otp)
+    return ok
+
+
+def source_addr(request: Request) -> str:
+    return (request.headers.get("x-real-ip") or (request.client.host if request.client else "") or "")[:64]
+
+
+def record_audit(conn, actor: Optional[str], event_kind: str, target_ref: str, decision: str, request: Request) -> None:
+    # パスワード・ワンタイムコード・トークン・患者の個人情報は渡さない（呼び出し側の約束）
+    conn.execute(
+        "INSERT INTO access_audit_logs (actor_username, event_kind, target_ref, decision, source_addr) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        (actor[:64] if actor else None, event_kind, target_ref[:160], decision, source_addr(request)),
+    )
+    conn.commit()
+
+
+def issue_session(conn, username: str, channel: str) -> str:
     token = secrets.token_urlsafe(32)
     conn.execute(
         "INSERT INTO lab_sessions (token_sha256, username, channel, expires_at) "
@@ -80,14 +113,18 @@ def current_session(conn, authorization: Optional[str]) -> Optional[dict]:
     if not authorization or not authorization.startswith("Bearer "):
         return None
     token = authorization.removeprefix("Bearer ").strip()
-    if not token:
+    if not token or len(token) > 256:
         return None
     return conn.execute(
         "SELECT s.username, s.channel, a.role FROM lab_sessions s "
         "JOIN lab_remote_accounts a ON a.username = s.username "
-        "WHERE s.token_sha256 = %s AND s.expires_at > now()",
+        "WHERE s.token_sha256 = %s AND s.expires_at > now() AND a.account_status = 'active'",
         (sha256_hex(token),),
     ).fetchone()
+
+
+def auth_failed() -> HTTPException:
+    return HTTPException(status_code=401, detail="authentication_failed")
 
 
 @app.get("/ready")
@@ -98,73 +135,98 @@ def ready():
 
 
 @app.post("/remote/login")
-def remote_login(body: LoginIn):
+def remote_login(body: LoginIn, request: Request):
     with get_conn() as conn:
         acct = conn.execute(
-            "SELECT username, password_hash FROM lab_remote_accounts WHERE username = %s",
+            "SELECT username, password_hash, totp_secret_b32, mfa_enrolled, account_status, allow_remote "
+            "FROM lab_remote_accounts WHERE username = %s",
             (body.username,),
         ).fetchone()
-        if not acct or not verify_password(acct["password_hash"], body.password):
-            raise HTTPException(status_code=401, detail="authentication_failed")
-        # 問題：otp は受け取るだけで検証していない。account_status・allow_remote も見ていない
-        token = issue_session(conn, acct["username"])
-    return {"token": token, "username": acct["username"], "channel": "remote"}
-
-
-@app.post("/remote/legacy/session")
-def legacy_session(body: LegacySessionIn):
-    # 問題：旧版互換の診断用ルート。更新時に廃止されないまま残り、パスワードなしでセッションを発行する
-    with get_conn() as conn:
-        acct = conn.execute(
-            "SELECT username FROM lab_remote_accounts WHERE username = %s", (body.username,)
-        ).fetchone()
         if not acct:
-            raise HTTPException(status_code=404, detail="unknown_account")
-        token = issue_session(conn, acct["username"])
-    return {"token": token, "username": acct["username"], "channel": "remote", "mode": "legacy"}
+            verify_password(_DUMMY_HASH, body.password)
+            record_audit(conn, None, "remote_login", "remote_login", "denied_bad_credentials", request)
+            raise auth_failed()
+        user = acct["username"]
+        if not verify_password(acct["password_hash"], body.password):
+            record_audit(conn, user, "remote_login", "remote_login", "denied_bad_credentials", request)
+            raise auth_failed()
+        if acct["account_status"] != "active":
+            record_audit(conn, user, "remote_login", "remote_login", "denied_account_disabled", request)
+            raise auth_failed()
+        if not acct["allow_remote"]:
+            record_audit(conn, user, "remote_login", "remote_login", "denied_remote_not_allowed", request)
+            raise auth_failed()
+        if not acct["mfa_enrolled"] or not verify_totp(acct["totp_secret_b32"], body.otp):
+            record_audit(conn, user, "remote_login", "remote_login", "denied_mfa", request)
+            raise auth_failed()
+        token = issue_session(conn, user, "remote")
+        record_audit(conn, user, "remote_login", "remote_login", "success", request)
+    return {"token": token, "username": user, "channel": "remote"}
+
+
+# 旧版互換の診断用ルート /remote/legacy/session は廃止した（ルート自体を持たない）
+
+
+def require_remote_session(conn, authorization: Optional[str], target: str, request: Request) -> dict:
+    sess = current_session(conn, authorization)
+    if not sess:
+        record_audit(conn, None, "remote_api", target, "denied_unauthenticated", request)
+        raise HTTPException(status_code=401, detail="authentication_required")
+    return sess
 
 
 @app.get("/remote/api/whoami")
-def whoami(authorization: Optional[str] = Header(default=None)):
+def whoami(request: Request, authorization: Optional[str] = Header(default=None)):
     with get_conn() as conn:
-        sess = current_session(conn, authorization)
-    if not sess:
-        raise HTTPException(status_code=401, detail="authentication_required")
+        sess = require_remote_session(conn, authorization, "whoami", request)
+        record_audit(conn, sess["username"], "remote_api", "whoami", "allowed", request)
     return {"username": sess["username"], "role": sess["role"], "channel": sess["channel"]}
 
 
 @app.get("/remote/api/schedule")
-def my_schedule(authorization: Optional[str] = Header(default=None)):
+def my_schedule(request: Request, authorization: Optional[str] = Header(default=None)):
     with get_conn() as conn:
-        sess = current_session(conn, authorization)
-        if not sess:
-            raise HTTPException(status_code=401, detail="authentication_required")
+        sess = require_remote_session(conn, authorization, "schedule", request)
         rows = conn.execute(
             "SELECT schedule_id, shift_date::text AS shift_date, note FROM lab_staff_schedule "
             "WHERE username = %s ORDER BY schedule_id",
             (sess["username"],),
         ).fetchall()
+        record_audit(conn, sess["username"], "remote_api", "schedule", "allowed", request)
     return {"username": sess["username"], "items": rows}
 
 
+def require_onsite_admin(conn, authorization: Optional[str], target: str, request: Request) -> dict:
+    sess = current_session(conn, authorization)
+    if not sess:
+        record_audit(conn, None, "internal_access", target, "denied_unauthenticated", request)
+        raise HTTPException(status_code=401, detail="authentication_required")
+    # 院内向けの経路は「院内端末（onsite）から入った ehr_admin」だけ。遠隔セッションは役割に関係なく拒否
+    if sess["channel"] != "onsite" or sess["role"] != "ehr_admin":
+        record_audit(conn, sess["username"], "internal_access", target, "denied_scope", request)
+        raise HTTPException(status_code=403, detail="forbidden_scope")
+    return sess
+
+
 @app.get("/internal/ehr/export")
-def ehr_export(authorization: Optional[str] = Header(default=None)):
-    # 問題：遠隔セッションかどうか・役割が何かを見ずに、全施設・全項目を一括で返す
+def ehr_export(request: Request, authorization: Optional[str] = Header(default=None)):
     with get_conn() as conn:
-        sess = current_session(conn, authorization)
-        if not sess:
-            raise HTTPException(status_code=401, detail="authentication_required")
-        rows = conn.execute("SELECT * FROM lab_patients ORDER BY patient_id").fetchall()
+        sess = require_onsite_admin(conn, authorization, "ehr_export", request)
+        rows = conn.execute(
+            "SELECT patient_id, facility_code, full_name, address, diagnosis, phone, mobile, email "
+            "FROM lab_patients ORDER BY patient_id LIMIT 100"
+        ).fetchall()
+        record_audit(conn, sess["username"], "internal_access", "ehr_export", "allowed", request)
     return {"count": len(rows), "items": rows}
 
 
 @app.get("/internal/carehome/residents")
-def carehome_residents(authorization: Optional[str] = Header(default=None)):
+def carehome_residents(request: Request, authorization: Optional[str] = Header(default=None)):
     with get_conn() as conn:
-        sess = current_session(conn, authorization)
-        if not sess:
-            raise HTTPException(status_code=401, detail="authentication_required")
+        sess = require_onsite_admin(conn, authorization, "carehome_residents", request)
         rows = conn.execute(
-            "SELECT * FROM lab_patients WHERE facility_code = 'facility_c' ORDER BY patient_id"
+            "SELECT patient_id, facility_code, full_name, address, diagnosis, phone, mobile, email "
+            "FROM lab_patients WHERE facility_code = 'facility_c' ORDER BY patient_id LIMIT 100"
         ).fetchall()
+        record_audit(conn, sess["username"], "internal_access", "carehome_residents", "allowed", request)
     return {"count": len(rows), "items": rows}

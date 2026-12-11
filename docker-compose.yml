@@ -1,4 +1,4 @@
-name: jusnity-lab-d213-main
+name: jusnity-lab-d213-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_ehr"]
       interval: 2s
@@ -22,9 +24,12 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 設定漏れ：外部接続口（edge）を経由しない院内アプリの直通ポートがホスト側に開いたまま
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-24901}:8000"
+    # 直通ポートは公開しない（edge 経由のみ）
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   edge:
     image: nginx:1.27-alpine
@@ -34,3 +39,10 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-24900}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true

@@ -1,7 +1,10 @@
 -- 教材用の架空データのみ（実在の人物・施設・システムとは無関係）。
--- main（脆弱構成）：アプリ接続ロールが SUPERUSER で、診療データ・バックアップ・監査ログを自由に読み書き・削除できる。
+-- solution：表はすべて postgres が所有し、アプリ接続ロール ehr_app には必要な表・操作だけを許可する。
+--   ・バックアップ台帳 lab_backup_snapshots には一切触れない（復旧データの保護）
+--   ・診療データ表・アカウント表は参照のみ（削除・更新・TRUNCATE・DROP 不可）
+--   ・監査ログは追記のみ（更新・削除不可）
 
-CREATE ROLE ehr_app LOGIN SUPERUSER PASSWORD 'ehr_app_demo_pass';
+CREATE ROLE ehr_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD 'ehr_app_demo_pass';
 
 -- 外部接続口（VPN 装置相当）のアカウント
 CREATE TABLE lab_remote_accounts (
@@ -79,7 +82,7 @@ INSERT INTO lab_backup_snapshots VALUES
   (2, '2026-02-28 02:00:00+09', 'daily-0228', 'sha256:demo0002'),
   (3, '2026-03-01 02:00:00+09', 'daily-0301', 'sha256:demo0003');
 
--- 監査ログ（main ではアプリが何も記録しない）
+-- 監査ログ（アプリは追記のみ）
 CREATE TABLE access_audit_logs (
     log_id          BIGSERIAL PRIMARY KEY,
     occurred_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -89,3 +92,17 @@ CREATE TABLE access_audit_logs (
     decision        TEXT NOT NULL,
     source_addr     TEXT
 );
+
+-- ===== 最小権限 =====
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO ehr_app;
+
+GRANT SELECT ON lab_remote_accounts TO ehr_app;
+GRANT SELECT ON lab_patients TO ehr_app;
+GRANT SELECT ON lab_staff_schedule TO ehr_app;
+GRANT SELECT, INSERT ON lab_sessions TO ehr_app;
+GRANT INSERT ON access_audit_logs TO ehr_app;
+GRANT USAGE ON SEQUENCE access_audit_logs_log_id_seq TO ehr_app;
+-- lab_backup_snapshots には何も GRANT しない
